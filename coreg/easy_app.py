@@ -154,7 +154,8 @@ def _chunked_uploader_widget(key, btn_label, exts):
       const wrap = document.getElementById("pwrap_{key}");
       const bar = document.getElementById("pbar_{key}");
       const msg = document.getElementById("pmsg_{key}");
-      const CHUNK = 20 * 1024 * 1024;
+      const CHUNK = 16 * 1024 * 1024;
+      const CONCURRENCY = 6;
       const UPID = {json.dumps(upid)};
       const SLOT = {json.dumps(key)};
       const BTN = {json.dumps(btn_label)};
@@ -165,15 +166,15 @@ def _chunked_uploader_widget(key, btn_label, exts):
         return Math.round(b / 1e3) + " KB";
       }}
 
-      async function sendChunk(url, headers, blob) {{
+      async function postWithRetry(url, headers, body) {{
         for (let attempt = 0; attempt < 4; attempt++) {{
           try {{
-            const r = await fetch(url, {{ method: "POST", headers, body: blob }});
+            const r = await fetch(url, {{ method: "POST", headers, body }});
             if (r.ok) return await r.json();
           }} catch (e) {{}}
           await new Promise(res => setTimeout(res, 1000 * (attempt + 1)));
         }}
-        throw new Error("Chunk upload failed after retries");
+        throw new Error("Upload failed after retries");
       }}
 
       input.addEventListener("change", async () => {{
@@ -187,31 +188,35 @@ def _chunked_uploader_widget(key, btn_label, exts):
           const totalAll = files.reduce((a, f) => a + f.size, 0);
           let sentAll = 0;
           const t0 = Date.now();
+
           for (let fi = 0; fi < files.length; fi++) {{
             const file = files[fi];
             const total = file.size;
-            let offset = 0;
-            while (offset < total || total === 0) {{
-              const end = Math.min(offset + CHUNK, total);
-              const blob = file.slice(offset, end);
-              const done = end >= total ? "1" : "0";
-              await sendChunk("/upload/chunk", {{
-                "X-Upload-Id": UPID,
-                "X-Slot": SLOT,
-                "X-Filename": file.name,
-                "X-Offset": String(offset),
-                "X-Total-Size": String(total),
-                "X-Done": done
-              }}, blob);
-              sentAll += (end - offset);
-              offset = end;
-              const pct = totalAll > 0 ? Math.min(100, Math.round(sentAll * 100 / totalAll)) : 100;
-              const elapsed = Math.max(0.1, (Date.now() - t0) / 1000);
-              const mbps = (sentAll / 1e6 / elapsed).toFixed(1);
-              bar.style.width = pct + "%";
-              msg.textContent = `(${{fi + 1}}/${{files.length}}) ${{file.name}}: ${{pct}}% · ${{fmtBytes(sentAll)}} / ${{fmtBytes(totalAll)}} · ${{mbps}} MB/s`;
-              if (total === 0) break;
+            const baseHeaders = {{ "X-Upload-Id": UPID, "X-Slot": SLOT, "X-Filename": file.name }};
+            await postWithRetry("/upload/init", baseHeaders, null);
+
+            const offsets = [];
+            for (let off = 0; off < total; off += CHUNK) offsets.push(off);
+            let idx = 0;
+
+            async function worker() {{
+              while (idx < offsets.length) {{
+                const off = offsets[idx++];
+                const end = Math.min(off + CHUNK, total);
+                const blob = file.slice(off, end);
+                await postWithRetry("/upload/chunk", {{ ...baseHeaders, "X-Offset": String(off) }}, blob);
+                sentAll += (end - off);
+                const pct = totalAll > 0 ? Math.min(100, Math.round(sentAll * 100 / totalAll)) : 100;
+                const elapsed = Math.max(0.1, (Date.now() - t0) / 1000);
+                const mbps = (sentAll / 1e6 / elapsed).toFixed(1);
+                bar.style.width = pct + "%";
+                msg.textContent = `(${{fi + 1}}/${{files.length}}) ${{file.name}}: ${{pct}}% · ${{fmtBytes(sentAll)}} / ${{fmtBytes(totalAll)}} · ${{mbps}} MB/s`;
+              }}
             }}
+
+            const workers = Array.from({{ length: Math.min(CONCURRENCY, Math.max(1, offsets.length)) }}, () => worker());
+            await Promise.all(workers);
+            await postWithRetry("/upload/finish", baseHeaders, null);
           }}
           bar.style.background = "#16a34a";
           msg.textContent = `Uploaded ${{files.length}} file(s) (${{fmtBytes(totalAll)}}). Loading into app...`;

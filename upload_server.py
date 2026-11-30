@@ -1,7 +1,8 @@
 """Lightweight chunked file upload server for large (5 GB+) slides.
 
-Receives 20 MB chunks via POST /upload/chunk and streams them directly to disk
-so neither RAM nor Railway's 300s single-request timeout is hit.
+Receives parallel chunks via POST /upload/chunk and writes them directly to
+their byte offsets on disk so neither RAM nor Railway's 300s request timeout
+is hit, while saturating available upload bandwidth.
 """
 import os
 import re
@@ -32,6 +33,21 @@ async def clear_slot(request):
     return JSONResponse({"ok": True})
 
 
+async def init_file(request):
+    h = request.headers
+    upload_id = _safe(h.get("x-upload-id"), "")
+    slot = _safe(h.get("x-slot"), "")
+    filename = _safe(h.get("x-filename"), "")
+    if not upload_id or not slot or not filename:
+        return JSONResponse({"error": "missing headers"}, status_code=400)
+    dest = os.path.join(UPLOADS, upload_id, slot)
+    os.makedirs(dest, exist_ok=True)
+    part_path = os.path.join(dest, filename + ".part")
+    with open(part_path, "wb"):
+        pass
+    return JSONResponse({"ok": True})
+
+
 async def upload_chunk(request):
     h = request.headers
     upload_id = _safe(h.get("x-upload-id"), "")
@@ -44,26 +60,45 @@ async def upload_chunk(request):
         offset = int(h.get("x-offset", "0"))
     except ValueError:
         return JSONResponse({"error": "invalid offset"}, status_code=400)
-    done = h.get("x-done") == "1"
 
     dest = os.path.join(UPLOADS, upload_id, slot)
     os.makedirs(dest, exist_ok=True)
     part_path = os.path.join(dest, filename + ".part")
-    final_path = os.path.join(dest, filename)
 
-    mode = "r+b" if os.path.exists(part_path) and offset > 0 else "wb"
     written = 0
-    with open(part_path, mode) as fh:
-        fh.seek(offset)
+    fd = os.open(part_path, os.O_CREAT | os.O_WRONLY, 0o644)
+    try:
+        pos = offset
         async for chunk in request.stream():
-            if chunk:
-                fh.write(chunk)
-                written += len(chunk)
+            if not chunk:
+                continue
+            if hasattr(os, "pwrite"):
+                n = os.pwrite(fd, chunk, pos)
+            else:
+                os.lseek(fd, pos, os.SEEK_SET)
+                n = os.write(fd, chunk)
+            pos += n
+            written += n
+    finally:
+        os.close(fd)
 
-    if done:
-        os.replace(part_path, final_path)
+    return JSONResponse({"ok": True, "written": written})
 
-    return JSONResponse({"ok": True, "written": written, "done": done, "filename": filename})
+
+async def finish_file(request):
+    h = request.headers
+    upload_id = _safe(h.get("x-upload-id"), "")
+    slot = _safe(h.get("x-slot"), "")
+    filename = _safe(h.get("x-filename"), "")
+    if not upload_id or not slot or not filename:
+        return JSONResponse({"error": "missing headers"}, status_code=400)
+    dest = os.path.join(UPLOADS, upload_id, slot)
+    part_path = os.path.join(dest, filename + ".part")
+    final_path = os.path.join(dest, filename)
+    if not os.path.exists(part_path):
+        return JSONResponse({"error": "part file not found"}, status_code=404)
+    os.replace(part_path, final_path)
+    return JSONResponse({"ok": True, "filename": filename, "size": os.path.getsize(final_path)})
 
 
 async def upload_status(request):
@@ -83,7 +118,9 @@ async def upload_status(request):
 app = Starlette(
     routes=[
         Route("/upload/clear", clear_slot, methods=["POST"]),
+        Route("/upload/init", init_file, methods=["POST"]),
         Route("/upload/chunk", upload_chunk, methods=["POST"]),
+        Route("/upload/finish", finish_file, methods=["POST"]),
         Route("/upload/status", upload_status, methods=["GET"]),
     ]
 )
